@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from .constants import (
     INTERVIEW_MODE_EXCLUSIVE,
     RECEIVER_FIRM_FIRST,
+    REVEAL_CARRYOVER,
+    REVEAL_MODELS,
+    REVEAL_SCALED_NOISY,
     VISIBILITY_MATCHED_STATUS,
 )
 
@@ -102,18 +105,81 @@ class HireRLConfig:
     # the obs distribution and degrade the policy OOD.
     public_retention_signal: bool = False
 
+    # How the post-retention belief signal depends on tenure.
+    #
+    # "scaled_noisy" (default, unchanged):
+    #     hat_x(tau) = sigmoid(lambda_reveal * tau) * x + N(0, sigma_match)
+    #   The signal is biased towards zero at low tenure and the noise never
+    #   shrinks, so hat_x does not converge to x: with non-degenerate Gaussian
+    #   noise it leaves any fixed neighbourhood of x infinitely often. It also
+    #   means expected reward grows with tenure on its own, since the sigmoid
+    #   runs from 0.5 at tau = 0 to 1.
+    #
+    # "shrinking_noise":
+    #     hat_x(tau) = x + exp(-lambda_reveal * tau) * N(0, sigma_reveal)
+    #   Unbiased at every tenure, with geometrically shrinking variance. The
+    #   variances are summable, so hat_x -> x almost surely and the asymptotic
+    #   revelation property holds as stated without any separate averaging
+    #   estimator. Because E[hat_x(tau)] = x for all tau, holding a match buys
+    #   precision rather than a larger mean, which separates "reasoning under
+    #   delayed information" from "tenure-dependent reward growth".
+    #
+    # "carryover":
+    #     hat_x(n) = x + exp(-lambda_reveal * n) * (hat_x_interview - x)
+    #                  + N(0, sigma_match)
+    #   n is the pair's cumulative tenure INCLUDING the current period, so
+    #   n >= 1 for every on-the-job observation. hat_x_interview is the
+    #   pair's last interview observation before its first match; interviews
+    #   after the pair has been matched leave it (and the belief) unchanged.
+    #   The interview error decays geometrically, while the on-the-job noise
+    #   is redrawn every period and does not shrink. For a fixed pair and
+    #   tenure, E[hat_x(n)] = x (both noise terms are zero-mean). Given the
+    #   interview, hat_x(n) is biased toward it by
+    #   exp(-lambda n) * (hat_x_interview - x), which summed over all matched
+    #   periods is (hat_x_interview - x) / (e^lambda - 1): about 0.58 times
+    #   the interview error at lambda = 1. A single observation does not
+    #   converge (noise floor sigma_match); its running average does.
+    #   Not compatible with public_retention_signal.
+    #
+    # Default reproduces the historical model bit-exactly, including RNG
+    # consumption. Should match between training and eval: a mismatch shifts
+    # both the observation distribution and the reward scale.
+    revelation_model: str = REVEAL_SCALED_NOISY
+
+    # Standard deviation of the tenure-zero retention observation under
+    # revelation_model="shrinking_noise"; scaled by exp(-lambda_reveal * tau)
+    # thereafter. Choose it on the scale of sigma_init so a freshly retained
+    # pair is no better informed than the prior it replaces. Ignored under
+    # "scaled_noisy", which uses sigma_match instead.
+    sigma_reveal: float = 3.0
+
     # When False, ``HireRLEnv._step_impl`` skips ``compute_all_metrics`` entirely
     # and emits zero-valued ``info["settled_metrics"]``. compute_all_metrics
     # runs three Nw*Nf-iteration DA fori_loops per env step (regret, friction
     # loss, reference matching) and at Nw=Nf=100 it dominates env-step cost --
     # but ``train_hirerl_ippo.py`` does not read info anywhere, so during PPO
-    # training the work is pure waste. Eval scripts (eval_and_plot.py,
-    # train_hirerl_planner.py, friction_loss_demo.py) DO read settled_metrics,
+    # training the work is pure waste. Eval scripts (eval_and_plot.py) DO
+    # read settled_metrics,
     # so they need this True. Default True for backwards compatibility; flip
     # to False for training envs only.
     compute_settled_metrics: bool = True
 
     def __post_init__(self):
+        if self.revelation_model not in REVEAL_MODELS:
+            raise ValueError(
+                f"revelation_model must be one of {REVEAL_MODELS}; "
+                f"got {self.revelation_model!r}."
+            )
+        if self.revelation_model == REVEAL_CARRYOVER and self.public_retention_signal:
+            raise ValueError(
+                "revelation_model='carryover' keeps a per-pair interview "
+                "observation and cannot be combined with "
+                "public_retention_signal=True."
+            )
+        if self.sigma_reveal < 0:
+            raise ValueError(
+                f"sigma_reveal must be non-negative; got {self.sigma_reveal}."
+            )
         # sigma_interview > sigma_match is required so that retention can be
         # asymptotically more accurate than interview as tenure accumulates.
         # If equal or reversed, retention always carries the sigmoid-bias

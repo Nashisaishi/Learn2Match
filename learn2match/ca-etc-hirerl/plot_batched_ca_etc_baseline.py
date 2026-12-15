@@ -14,8 +14,6 @@ the shared batched plotting / CSV helpers.
 
 Usage
 -----
-    cd /home/hisaishi/hireRL
-    conda activate jaxenv
     python learn2match/ca-etc-hirerl/plot_batched_ca_etc_baseline.py \
         --Nw 5 --Nf 5 --d 4 --horizon 200 \
         --num_seeds 32 --T0 5 --gamma 0.4 \
@@ -82,6 +80,15 @@ def main() -> None:
     parser.add_argument("--sigma_interview", type=float, default=0.3)
     parser.add_argument("--sigma_match", type=float, default=0.1)
     parser.add_argument("--lambda_reveal", type=float, default=1.0)
+    parser.add_argument(
+        "--revelation_model", choices=["scaled_noisy", "shrinking_noise", "carryover"],
+        default="scaled_noisy",
+        help="How the post-retention belief depends on tenure. 'scaled_noisy' (default, unchanged) uses sigmoid(lambda*tau)*x + N(0, sigma_match): biased at low tenure, and the noise never shrinks so beliefs do not converge. 'shrinking_noise' uses x + exp(-lambda*tau)*N(0, sigma_reveal): unbiased at every tenure with variance going to zero, so beliefs converge to the latent profile and expected reward stops growing with tenure on its own. 'carryover' uses x + exp(-lambda*n)*(interview observation - x) + N(0, sigma_match), n = cumulative tenure including the current period. Must match between training and eval.",
+    )
+    parser.add_argument(
+        "--sigma_reveal", type=float, default=3.0,
+        help="Tenure-zero noise scale under --revelation_model shrinking_noise. Ignored under scaled_noisy, which uses --sigma_match instead.",
+    )
     parser.add_argument("--no_confidence_check", action="store_true")
     parser.add_argument(
         "--outside_option", type=float, default=0.0,
@@ -101,6 +108,21 @@ def main() -> None:
     )
     parser.add_argument("--out_dir", type=str, default=None,
                         help="PNG output dir (default: timestamped subdir under plots/).")
+    parser.add_argument(
+        "--gs_search", action="store_true",
+        help="Play Gale-Shapley out in the market during exploitation, as in "
+             "the commit loop of the original CA-ETC: unmatched workers propose "
+             "down their estimated lists and each firm keeps its best proposer. "
+             "A round takes two periods (propose and hold, then release), and "
+             "the rounds go on for the whole exploitation block. "
+             "Without this flag Gale-Shapley is computed in one step and the "
+             "matching is re-formed every other period (the submission version).")
+    parser.add_argument(
+        "--gs_hold", action="store_true",
+        help="With Gale-Shapley played in the market (implies --gs_search): "
+             "after the first round in which nobody is rejected, hold the "
+             "matching in every period instead of releasing it every other "
+             "period. Uses a market-wide signal that single agents do not observe.")
     parser.add_argument("--no_plots", action="store_true")
     parser.add_argument("--no_wandb", action="store_true")
     parser.add_argument("--no_cum_welfare", action="store_true",
@@ -108,10 +130,8 @@ def main() -> None:
     parser.add_argument("--no_per_period_welfare", action="store_true",
                         help="Skip the per-period social_welfare.png plot.")
     parser.add_argument("--no_da_ref", action="store_true",
-                        help="In SW plots, skip the DA-ref curve.")
-    parser.add_argument("--no_planner", action="store_true",
-                        help="In SW plots, skip the planner first-best "
-                             "curve (host-side linear_sum_assignment).")
+                        help="In SW plots, skip the Worker-Optimal Stable "
+                             "Matching curve.")
     parser.add_argument("--unified_seeds", action="store_true",
                         help="Use the same per-seed env.reset key derivation "
                              "as learn2match/examples/eval_and_plot.py "
@@ -121,7 +141,7 @@ def main() -> None:
                              "upper bounds line up exactly when overlaying. "
                              "Off by default to preserve reproducibility of "
                              "older runs.")
-    parser.add_argument("--wandb_entity", default="haijingzong-university-of-washington")
+    parser.add_argument("--wandb_entity", default=None)
     parser.add_argument("--wandb_project", default="hireRL")
     parser.add_argument("--run_name", default=None)
     args = parser.parse_args()
@@ -140,6 +160,8 @@ def main() -> None:
         lambda_reveal=args.lambda_reveal,
         outside_option=args.outside_option,
         non_negative_features=args.non_negative_features,
+        revelation_model=args.revelation_model,
+        sigma_reveal=args.sigma_reveal,
     )
     env = HireRLEnv(config)
 
@@ -174,6 +196,11 @@ def main() -> None:
         f"d={args.d}, horizon={args.horizon}, T0={T0}, gamma={args.gamma}"
     )
 
+    if args.gs_search or args.gs_hold:
+        print("Exploitation: Gale-Shapley played in the market, "
+              + ("held every period after the first round without a rejection (--gs_hold)."
+                 if args.gs_hold else "released every other period for the whole block (--gs_search)."))
+
     base_rng = jax.random.PRNGKey(args.seed)
     baseline = BatchedCAETCBaseline(
         env=env,
@@ -183,6 +210,8 @@ def main() -> None:
         T0=T0, gamma=args.gamma,
         use_confidence_check=not args.no_confidence_check,
         unified_seeds=args.unified_seeds,
+        gs_search=args.gs_search,
+        gs_hold=args.gs_hold,
     )
 
     t0 = time.perf_counter()
@@ -200,9 +229,8 @@ def main() -> None:
 
     # Planner welfare via host-side linear_sum_assignment on the per-snapshot
     # true U = x @ y.T. Stashed back into history so save_batched_cumulative_csvs
-    # picks it up (PPO eval already populates this key in eval_and_plot.py:505)
-    # and so cum_welfare_plot.make_welfare_figures can reuse it instead of
-    # recomputing.
+    # picks it up (PPO eval already populates this key in eval_and_plot.py:505).
+    # It goes to the CSVs only; no figure draws it.
     if "social_welfare_planner" not in history and {"x_snap", "y_snap"}.issubset(history):
         history["social_welfare_planner"] = _planner_per_period(
             np.asarray(history["x_snap"]), np.asarray(history["y_snap"])
@@ -258,7 +286,6 @@ def main() -> None:
         welfare_figs = make_welfare_figures(
             history,
             with_da_ref=not args.no_da_ref,
-            with_planner=not args.no_planner,
             include_per_period=not args.no_per_period_welfare,
             include_cumulative=not args.no_cum_welfare,
         )

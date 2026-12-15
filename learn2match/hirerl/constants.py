@@ -18,4 +18,11 @@ VISIBILITY_MATCHING_PAIRS = "matching_pairs"
 RECEIVER_FIRM_FIRST = "firm_first"
 RECEIVER_WORKER_FIRST = "worker_first"
 
+# How the post-retention belief signal depends on tenure. See
+# HireRLConfig.revelation_model.
+REVEAL_SCALED_NOISY = "scaled_noisy"
+REVEAL_SHRINKING_NOISE = "shrinking_noise"
+REVEAL_CARRYOVER = "carryover"
+REVEAL_MODELS = (REVEAL_SCALED_NOISY, REVEAL_SHRINKING_NOISE, REVEAL_CARRYOVER)
+
 NOOP = 0

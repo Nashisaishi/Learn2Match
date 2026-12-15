@@ -1,14 +1,16 @@
-# Python dependencies for Learn2Match.
-# Tested with Python >= 3.10.
-
-# JAX: for GPU training, install the CUDA wheel matching your system, e.g.
-#   pip install --upgrade "jax[cuda12]" -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
-# For CPU-only experiments the plain `jax` wheel below is enough.
-jax>=0.4.20
-flax>=0.8.0
-
-numpy>=1.24
-matplotlib>=3.7
-pandas>=2.0
-tqdm>=4.65
-wandb>=0.16
+# Versions used for the paper's runs, with Python 3.11.
+# For GPU training install the CUDA build of JAX that matches your system,
+# for example:  pip install "jax[cuda12]==0.8.2"
+jax==0.8.2
+flax==0.12.2
+optax==0.2.6
+distrax==0.1.7      # pulls in tfp-nightly (TensorFlow Probability, JAX substrate)
+chex==0.1.91
+numpy==2.4.1
+scipy==1.17.0
+pandas==2.3.3
+matplotlib>=3.8
+tqdm
+pyyaml
+pillow
+wandb==0.25.1       # optional at run time: logging is off unless USE_WANDB=1

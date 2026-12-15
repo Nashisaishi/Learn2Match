@@ -21,6 +21,12 @@ class HireRLState(BaseEnvState):
     hat_x: jax.Array        # (Nw, Nf, d) firm-side belief about worker
     hat_y: jax.Array        # (Nw, Nf, d) worker-side belief about firm
 
+    # Last interview observation of each pair before its first match. Only
+    # revelation_model="carryover" writes or reads these; under the other
+    # models they keep their initial value.
+    hat_x_interview: jax.Array      # (Nw, Nf, d)
+    hat_y_interview: jax.Array      # (Nw, Nf, d)
+
     interviewed: jax.Array          # (Nw, Nf) bool
     matched: jax.Array              # (Nw, Nf) bool
     tentative_matched: jax.Array    # (Nw, Nf) bool

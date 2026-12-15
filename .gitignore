@@ -2,14 +2,15 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .ipynb_checkpoints/
-
-# Local artifacts
 .DS_Store
 *.swp
+.idea/
+.venv/
 
 # Run outputs
+eval_runs
 wandb/
-eval_runs/
 .jax_cache/
 learn2match/examples/checkpoints/
 learn2match/examples/plots/
+learn2match/mappo-hirerl/plots/

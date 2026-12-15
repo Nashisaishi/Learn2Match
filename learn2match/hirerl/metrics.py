@@ -227,6 +227,61 @@ def friction_loss(state: HireRLState, outside: float) -> jax.Array:
     return ref_true_value - bi_true_value
 
 
+def ground_truth_metrics(
+    U: jax.Array,
+    ref_matched: jax.Array,
+    bi_matched: jax.Array,
+    exec_matched: jax.Array,
+) -> dict:
+    """Ground-truth-scale metrics: every term valued at ``U[i, j] = <x_i, y_j>``.
+
+    Takes matchings rather than a state so every baseline can call it with what
+    it already holds -- the ETC drivers track ``exec_matched`` themselves and
+    solve ``ref_matched`` once per episode rather than once per period.
+
+    Writing ``V(M) = sum_{(i, j) in M} U[i, j]``, the returned quantities are::
+
+        regret_true_total   = V(ref) - V(exec)   executed matching vs the stable one
+        friction_loss       = V(ref) - V(bi)     cost of incorrect beliefs
+        execution_loss      = V(bi)  - V(exec)   cost of not executing what beliefs prefer
+        social_welfare_true = 2 * V(exec)        both sides value a pair at U, hence 2x
+
+    so that at every call, exactly::
+
+        regret_true_total = friction_loss + execution_loss
+
+    Only the matching differs across the terms; the scale never does. That
+    decomposition holds only while ``exec_matched`` is read in one gauge
+    throughout -- ``state.matched`` (committed) or ``state.matched |
+    state.tentative_matched`` (effective). ``friction_loss`` does not involve
+    ``exec_matched`` and is identical under both.
+
+    ``regret_true_pos_total`` is the positive-part, per-worker variant of
+    ``regret_true_total``: an unstable matching can carry the same aggregate
+    value as the stable one, in which case the total reads 0 while the
+    per-worker losses do not. All of these may be negative, because
+    ``ref_matched`` is the *stable* matching, which need not maximize welfare.
+    """
+    ref_f = ref_matched.astype(jnp.float32)
+    bi_f = bi_matched.astype(jnp.float32)
+    exec_f = exec_matched.astype(jnp.float32)
+
+    ref_value = jnp.sum(ref_f * U)
+    bi_value = jnp.sum(bi_f * U)
+    exec_value = jnp.sum(exec_f * U)
+
+    per_w_ref = jnp.sum(ref_f * U, axis=1)
+    per_w_exec = jnp.sum(exec_f * U, axis=1)
+
+    return {
+        "regret_true_total":     ref_value - exec_value,
+        "regret_true_pos_total": jnp.sum(jnp.maximum(per_w_ref - per_w_exec, 0.0)),
+        "friction_loss":         ref_value - bi_value,
+        "execution_loss":        bi_value - exec_value,
+        "social_welfare_true":   2.0 * exec_value,
+    }
+
+
 def match_rate(state: HireRLState) -> jax.Array:
     Nw, Nf = state.matched.shape
     norm = jnp.float32(max(min(Nw, Nf), 1))
@@ -252,17 +307,22 @@ def compute_all_metrics(state: HireRLState, outside: float) -> dict:
     :func:`is_settled_transition`. See module docstring.
     """
     ref_matched = reference_match(state, outside)
+    bi_matched = belief_induced_match(state, outside)
     U = true_utility(state)
     ref_f = ref_matched.astype(jnp.float32)
+    # ``state.matched`` is the committed gauge, matching what social_welfare /
+    # worker_regret / firm_regret read below. ``friction_loss`` comes out of the
+    # same call, which is why it is not computed separately here: solving ref and
+    # bi once and sharing them costs two DA loops per settled step instead of three.
     return {
         "social_welfare": social_welfare(state),
         "social_welfare_da_ref": jnp.sum(ref_f * (U + U)),
         "worker_regret": worker_regret(state, ref_matched),
         "firm_regret": firm_regret(state, ref_matched),
-        "friction_loss": friction_loss(state, outside),
         "match_rate": match_rate(state),
         "interview_rate": interview_rate(state),
         "dissolution_rate": dissolution_rate(state),
+        **ground_truth_metrics(U, ref_matched, bi_matched, state.matched),
     }
 
 
@@ -284,6 +344,11 @@ def compute_all_metrics_zero() -> dict:
         "match_rate":             z,
         "interview_rate":         z,
         "dissolution_rate":       z,
+        # ground_truth_metrics keys -- keep in sync with that function.
+        "regret_true_total":      z,
+        "regret_true_pos_total":  z,
+        "execution_loss":         z,
+        "social_welfare_true":    z,
     }
 
 

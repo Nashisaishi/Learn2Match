@@ -30,10 +30,11 @@ from jax_pbt.policy.actor_critic import (
 from jax_pbt.trainer.ppo import PPOTransition
 from jax_pbt.utils import pytree_repeat_stack, rng_batch_split
 
-from hirerl import HireRLConfig, HireRLEnv, MaskedSharedActorCriticModel
+from hirerl import HireRLConfig, HireRLEnv, PerCandidateActorCriticModel
 from hirerl.metrics import compute_all_metrics
 
 from eval_and_plot import build_stateful_rollout_fn, compute_planner_welfare
+from value_clipped_trainer import ValueClippedActorCriticPPOTrainer as ValueClippedPPOTrainer
 
 
 def get_args() -> argparse.Namespace:
@@ -116,6 +117,36 @@ def get_args() -> argparse.Namespace:
              "match between training and eval -- mismatched flags shift the "
              "obs distribution and degrade the policy OOD.",
     )
+    parser.add_argument(
+        "--revelation_model", choices=["scaled_noisy", "shrinking_noise", "carryover"],
+        default="scaled_noisy",
+        help="How the post-retention belief depends on tenure. 'scaled_noisy' (default, unchanged) uses sigmoid(lambda*tau)*x + N(0, sigma_match): biased at low tenure, and the noise never shrinks so beliefs do not converge. 'shrinking_noise' uses x + exp(-lambda*tau)*N(0, sigma_reveal): unbiased at every tenure with variance going to zero, so beliefs converge to the latent profile and expected reward stops growing with tenure on its own. 'carryover' uses x + exp(-lambda*n)*(interview observation - x) + N(0, sigma_match), n = cumulative tenure including the current period: the interview error decays, the on-the-job noise does not, and the running average converges. Must match between training and eval.",
+    )
+    parser.add_argument(
+        "--sigma_reveal", type=float, default=3.0,
+        help="Tenure-zero noise scale under --revelation_model shrinking_noise. Ignored under scaled_noisy, which uses --sigma_match instead.",
+    )
+    parser.add_argument(
+        "--interview_mode", type=str, default="exclusive_role",
+        choices=["exclusive_role", "capacity_limited"],
+        help="Interview matching protocol. 'exclusive_role' (default): an agent "
+             "that proposes an interview cannot also accept one the same step, "
+             "so each interview needs one proposer + one non-proposing accepter. "
+             "'capacity_limited': drops that constraint (a proposer may also "
+             "accept), capped by the per-step interview capacity. Use "
+             "capacity_limited to test whether the exclusive-role constraint is "
+             "what drives the 'everyone proposes -> no interviews form' deadlock "
+             "at scale. Should match between training and eval.",
+    )
+    parser.add_argument(
+        "--init_from_ckpt", type=str, default="",
+        help="Warm-start: load worker/firm trainer states (params + optimizer "
+             "moments) from this checkpoint instead of random init, then keep "
+             "training. Architecture flags (--hidden_size, --use_rnn) and env "
+             "shapes (Nw/Nf/d) must match the checkpoint. Use to test whether a "
+             "low-regret 'good point' checkpoint is an unstable attractor -- "
+             "i.e. whether continued training drifts back into collapse.",
+    )
 
     # Training
     parser.add_argument("--total_env_steps", type=int, default=int(1e6))
@@ -136,6 +167,19 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--gamma", type=float, default=0.997)
     parser.add_argument("--gae_lam", type=float, default=0.95)
     parser.add_argument("--ratio_clip", type=float, default=0.2)
+    parser.add_argument(
+        "--value_clip", type=float, default=None,
+        help="Enable PPO value clipping with this threshold (default None = "
+             "off). Bounds how far the critic may move from its rollout-time "
+             "prediction in one update: v_clipped = v_old + clip(v - v_old, "
+             "-c, c), loss = max((v-target)^2, (v_clipped-target)^2). Uses "
+             "value_clipped_trainer.ValueClippedActorCriticPPOTrainer, because "
+             "jax_pbt's built-in value_clip clips around target_val instead of "
+             "v_old, which makes its max() degenerate to the unclipped loss "
+             "(i.e. it is a no-op). Watch worker/val_clip_fraction in the npz: "
+             "near 0 means the threshold never binds, near 1 means the critic "
+             "is frozen. Threshold is in value units, not normalized.",
+    )
     parser.add_argument("--entropy_coef", type=float, default=0.01)
     parser.add_argument("--val_loss_coef", type=float, default=0.5)
     parser.add_argument("--grad_clip_norm", type=float, default=1.0)
@@ -155,7 +199,7 @@ def get_args() -> argparse.Namespace:
         help="How often (in env steps) to run an eval rollout, log aggregate "
              "metrics to W&B, and append to the learning-curve buffer. "
              "0 disables eval entirely (also skips the final "
-             "learning_curve.png/.npz output).",
+             "ippo_learning_curve.png/.npz output).",
     )
     parser.add_argument("--num_eval_episodes", type=int, default=16,
                         help="Number of independent eval episodes (vmapped) "
@@ -174,11 +218,21 @@ def get_args() -> argparse.Namespace:
                         help="Also save a *_best.pkl whenever eval metric (default: "
                              "social_welfare mean) reaches a new high. Final *.pkl is "
                              "still saved at end-of-training as before.")
+    parser.add_argument("--save_all_checkpoints", action="store_true",
+                        help="Save a checkpoint at EVERY eval point, tagged "
+                             "*_step{env_step}.pkl, in addition to the final "
+                             "*.pkl. The step tags line up 1:1 with the "
+                             "learning-curve npz snapshots, so any point on the "
+                             "curve (e.g. the low-regret 'good point' before a "
+                             "divergence) can be reloaded for post-hoc analysis. "
+                             "Requires --metric_log_every_env_steps > 0 (no-op "
+                             "otherwise). Each file is small (~1-2 MB at N=100); "
+                             "a 1.5M-step run writes ~26 per seed.")
     parser.add_argument("--best_metric", type=str, default="social_welfare",
                         help="Which eval metric (key in eval_stats) to track for "
                              "--save_best_ckpt. Default: social_welfare.")
     parser.add_argument("--plot_dir", type=str, default=os.path.join(_HERE, "plots"),
-                        help="Directory to save the final learning_curve.png/.npz "
+                        help="Directory to save the final ippo_learning_curve.png/.npz "
                              "(kept separate from --ckpt_dir so plots don't mix with .pkl files).")
     parser.add_argument(
         "--plot_true_matched_welfare", action="store_true",
@@ -206,6 +260,9 @@ class HireRLController(IPPOController):
             noisy_hat_init=args.noisy_hat_init,
             sigma_init=args.sigma_init,
             public_retention_signal=args.public_retention_signal,
+            revelation_model=args.revelation_model,
+            sigma_reveal=args.sigma_reveal,
+            interview_mode=args.interview_mode,
             # Training cycle discards env info, so the 3 DA fori_loops inside
             # compute_all_metrics are pure waste here. The separate eval_env
             # built below keeps the default True for its info-consuming path.
@@ -221,10 +278,10 @@ class HireRLController(IPPOController):
         worker_obs_space, firm_obs_space = self.batched_env.get_observation_space()
         worker_act_space, firm_act_space = self.batched_env.get_action_space()
 
-        self.worker_model = MaskedSharedActorCriticModel.build(
+        self.worker_model = PerCandidateActorCriticModel.build(
             worker_obs_space, worker_act_space, hidden_size=args.hidden_size, use_rnn=args.use_rnn
         )
-        self.firm_model = MaskedSharedActorCriticModel.build(
+        self.firm_model = PerCandidateActorCriticModel.build(
             firm_obs_space, firm_act_space, hidden_size=args.hidden_size, use_rnn=args.use_rnn
         )
 
@@ -246,12 +303,17 @@ class HireRLController(IPPOController):
             gae_lam=args.gae_lam,
             ppo_epochs=args.ppo_epochs,
             ratio_clip=args.ratio_clip,
+            value_clip=args.value_clip,
             chunk_length=args.chunk_length,
             num_minibatches=args.num_minibatches,
             minibatch_num_chunks=minibatch_num_chunks,
         )
-        self.worker_trainer = PPOTrainer(actor_critic_fn=self.worker_model, **common_kwargs)
-        self.firm_trainer = PPOTrainer(actor_critic_fn=self.firm_model, **common_kwargs)
+        # jax_pbt's own value_clip is a no-op (it clips around target_val, so the
+        # max() always returns the unclipped loss). When clipping is requested,
+        # use the subclass that clips around the rollout-time prediction.
+        trainer_cls = PPOTrainer if args.value_clip is None else ValueClippedPPOTrainer
+        self.worker_trainer = trainer_cls(actor_critic_fn=self.worker_model, **common_kwargs)
+        self.firm_trainer = trainer_cls(actor_critic_fn=self.firm_model, **common_kwargs)
 
         # Stateless PPOAgent objects are reused for both train rollouts (built
         # inside init_train) and eval rollouts (build_stateful_rollout_fn).
@@ -273,6 +335,9 @@ class HireRLController(IPPOController):
         # Each entry = {"env_step", "metrics": {key: {mean, std, ci_lo, ci_hi}},
         #               "raw": {key: ndarray(num_episodes, num_periods)}}.
         self.metric_buffer: list[dict] = []
+        # PPO optimization stats, one entry per ~5k-env-step logging point.
+        # Written into the learning-curve npz under optim_* keys.
+        self.optim_buffer: list[dict] = []
 
     def get_train_env_const_step(self) -> PyTreeNode:
         return pytree_repeat_stack(self.env_fn.default_const, (self.num_envs,))
@@ -375,6 +440,12 @@ class HireRLController(IPPOController):
         "social_welfare_da_ref",
         "social_welfare_planner",
         "friction_loss",
+        # Ground-truth-scale metrics (hirerl.metrics.ground_truth_metrics),
+        # committed gauge. regret_true_total = friction_loss + execution_loss.
+        "regret_true_total",
+        "regret_true_pos_total",
+        "execution_loss",
+        "social_welfare_true",
     )
 
     def _init_eval(self) -> None:
@@ -409,6 +480,9 @@ class HireRLController(IPPOController):
             noisy_hat_init=self.args.noisy_hat_init,
             sigma_init=self.args.sigma_init,
             public_retention_signal=self.args.public_retention_signal,
+            revelation_model=self.args.revelation_model,
+            sigma_reveal=self.args.sigma_reveal,
+            interview_mode=self.args.interview_mode,
         )
         eval_env = HireRLEnv(eval_config)
         rollout_single = build_stateful_rollout_fn(
@@ -485,6 +559,22 @@ class HireRLController(IPPOController):
     def run(self) -> None:
         rng, trainer_state_lst, agent_state_lst, env_state, obs_lst = self.init_run_state(self.rng)
 
+        if self.args.init_from_ckpt:
+            import pickle
+            from flax import serialization
+            with open(self.args.init_from_ckpt, "rb") as f:
+                ck = pickle.load(f)
+            trainer_state_lst = [
+                serialization.from_bytes(trainer_state_lst[0], ck["worker_trainer_state"]),
+                serialization.from_bytes(trainer_state_lst[1], ck["firm_trainer_state"]),
+            ]
+            print(f"Warm-started worker/firm trainer states from {self.args.init_from_ckpt}")
+
+        if self.args.save_all_checkpoints and self.eval_rollout is None:
+            print("[warn] --save_all_checkpoints has no effect: eval is off "
+                  "(--metric_log_every_env_steps <= 0), so there are no eval "
+                  "points to checkpoint at.")
+
         env_step = 0
         last_log = 0
         last_eval = 0
@@ -510,6 +600,21 @@ class HireRLController(IPPOController):
                     self.log(env_step, train_info_lst[1], log_prefix="firm")
                     self.log(env_step, optim_info_lst[0], log_prefix="worker")
                     self.log(env_step, optim_info_lst[1], log_prefix="firm")
+                    # Also buffer the optimization stats (grad_norm, val_loss,
+                    # pi_loss, entropy, ...) so they land in the learning-curve
+                    # npz. Without this they exist only in W&B, and a run made
+                    # with W&B off loses them entirely -- which blocks any
+                    # post-hoc "did the optimizer blow up at the collapse?"
+                    # analysis. Values are per-PPO-epoch arrays; keep every
+                    # epoch rather than their mean, since a blow-up in a single
+                    # epoch is exactly what averaging would hide.
+                    self.optim_buffer.append({
+                        "env_step": env_step,
+                        **{f"{side}/{k}": np.asarray(v, dtype=np.float64).ravel()
+                           for side, oi in (("worker", optim_info_lst[0]),
+                                            ("firm", optim_info_lst[1]))
+                           for k, v in oi.items()},
+                    })
                     metrics = compute_all_metrics(
                         jax.tree_util.tree_map(lambda x: x[0], env_state),
                         outside=self.config.outside_option,
@@ -523,6 +628,11 @@ class HireRLController(IPPOController):
                 if (self.eval_rollout is not None and
                         env_step - last_eval >= self.args.metric_log_every_env_steps):
                     last_eval = env_step
+                    # Every-eval checkpoint (tagged by step), so the policy at
+                    # any snapshot on the learning curve can be reloaded later.
+                    # Step tags match the metric_buffer / npz snapshots 1:1.
+                    if self.args.save_all_checkpoints and self.args.ckpt_dir:
+                        self._save_checkpoint(trainer_state_lst, suffix=f"_step{env_step}")
                     t_eval = time.perf_counter()
                     eval_stats, eval_raw = self._run_eval(trainer_state_lst)
                     eval_wall = time.perf_counter() - t_eval
@@ -577,9 +687,9 @@ class HireRLController(IPPOController):
     def _save_learning_curve(self) -> None:
         """Plot eval learning curves (mean line + 95% CI band) and dump raw history
         to npz. One figure per metric: worker / firm reward & regret, social
-        welfare (policy + worker-proposing DA + first-best planner co-plotted),
-        and friction loss. Each is also logged to W&B as
-        ``plot/learning_curve/<slug>``.
+        welfare (policy + Worker-Optimal Stable Matching co-plotted), and
+        friction loss. Each is also logged to W&B as
+        ``plot/ippo_learning_curve/<slug>``.
         """
         import matplotlib.pyplot as plt
 
@@ -589,13 +699,14 @@ class HireRLController(IPPOController):
         steps = np.array([m["env_step"] for m in self.metric_buffer], dtype=np.int64)
 
         # One figure per panel. Each entry: (slug, title, [(metric_key, label, color), ...]).
-        # The SW panel co-plots policy vs. worker-proposing DA vs. first-best planner;
-        # when --plot_true_matched_welfare is set, also overlays the true-x,y welfare
-        # of the policy's actual matching (a guaranteed lower-bound on planner).
+        # The SW panel co-plots the policy vs. the worker-optimal stable matching
+        # (worker-proposing DA on the true utilities); the planner's first best
+        # is still logged as a metric but not drawn. When
+        # --plot_true_matched_welfare is set, it also overlays the true-x,y
+        # welfare of the policy's actual matching.
         sw_panel_lines: list[tuple[str, str, str]] = [
-            ("social_welfare",         "policy (belief)", "C1"),
-            ("social_welfare_da_ref",  "DA ref",          "C2"),
-            ("social_welfare_planner", "planner",         "C3"),
+            ("social_welfare",         "policy (belief)",                "C1"),
+            ("social_welfare_da_ref",  "Worker-Optimal Stable Matching", "C2"),
         ]
         if self.args.plot_true_matched_welfare:
             sw_panel_lines.append(
@@ -629,9 +740,14 @@ class HireRLController(IPPOController):
                 mean = np.array([m["stats"][key]["mean"] for m in self.metric_buffer])
                 ci_lo = np.array([m["stats"][key]["ci_lo"] for m in self.metric_buffer])
                 ci_hi = np.array([m["stats"][key]["ci_hi"] for m in self.metric_buffer])
-                ax.plot(steps, mean, color=color, label=f"{label} mean")
+                # The reference line keeps its plain name in the legend
+                # ("Worker-Optimal Stable Matching"); its band is drawn but
+                # not listed.
+                is_ref = key == "social_welfare_da_ref"
+                ax.plot(steps, mean, color=color,
+                        label=label if is_ref else f"{label} mean")
                 ax.fill_between(steps, ci_lo, ci_hi, alpha=0.2, color=color,
-                                label=f"{label} 95% CI")
+                                label="_nolegend_" if is_ref else f"{label} 95% CI")
             ax.set_xlabel("env steps")
             ax.set_title(title)
             ax.grid(True, alpha=0.3)
@@ -647,7 +763,7 @@ class HireRLController(IPPOController):
 
             if wandb_run is not None:
                 try:
-                    wandb_run.log({f"plot/learning_curve/{slug}": wandb.Image(fig)})
+                    wandb_run.log({f"plot/ippo_learning_curve/{slug}": wandb.Image(fig)})
                 except Exception as e:
                     print(f"(skipping wandb image log for {slug}: {e})")
             plt.close(fig)
@@ -658,8 +774,35 @@ class HireRLController(IPPOController):
             key: np.stack([m["raw"][key] for m in self.metric_buffer], axis=0)
             for key in self.eval_metric_keys
         }
+        # PPO optimization stats on their own (finer) step grid, prefixed
+        # optim_ so they never collide with an eval metric name. Lets a
+        # post-hoc analysis line grad_norm / val_loss up against the regret
+        # curve without needing W&B.
+        # Each buffered value is a per-PPO-epoch array, so a stacked metric has
+        # shape (num_cycles, ppo_epochs) -- take .max(1) for spikes, .mean(1)
+        # for trends. Missing keys are filled with NaN of the right width so a
+        # metric that only exists in some configs (e.g. val_clip_fraction) still
+        # stacks cleanly.
+        optim_arrays = {}
+        if self.optim_buffer:
+            optim_arrays["optim_env_steps"] = np.array(
+                [o["env_step"] for o in self.optim_buffer], dtype=np.int64
+            )
+            keys = {k for o in self.optim_buffer for k in o if k != "env_step"}
+            for key in sorted(keys):
+                width = next(
+                    (np.asarray(o[key]).size for o in self.optim_buffer if key in o), 1
+                )
+                optim_arrays[f"optim_{key.replace('/', '_')}"] = np.stack(
+                    [
+                        np.asarray(o[key], dtype=np.float64).ravel()
+                        if key in o else np.full(width, np.nan)
+                        for o in self.optim_buffer
+                    ],
+                    axis=0,
+                )
         npz_path = os.path.join(out_dir, f"{self.args.run_name}_learning_curve.npz")
-        np.savez(npz_path, env_steps=steps, **raw_arrays)
+        np.savez(npz_path, env_steps=steps, **raw_arrays, **optim_arrays)
         print(f"Saved learning curve raw data to {npz_path}")
 
     def _save_checkpoint(self, trainer_state_lst, suffix: str = "") -> None:
@@ -687,6 +830,9 @@ class HireRLController(IPPOController):
                 "noisy_hat_init": self.args.noisy_hat_init,
                 "sigma_init": self.args.sigma_init,
                 "public_retention_signal": self.args.public_retention_signal,
+                "revelation_model": self.args.revelation_model,
+                "sigma_reveal": self.args.sigma_reveal,
+                "interview_mode": self.args.interview_mode,
             },
         }
         with open(path, "wb") as f:

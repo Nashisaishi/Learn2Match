@@ -89,7 +89,7 @@ def load_ppo_ckpt(env, ckpt_path):
         ActorCriticPPOAgent as PPOAgent,
         ActorCriticPPOTrainer as PPOTrainer,
     )
-    from hirerl import MaskedSharedActorCriticModel
+    from hirerl import PerCandidateActorCriticModel
 
     with open(ckpt_path, "rb") as f:
         ckpt = pickle.load(f)
@@ -104,8 +104,8 @@ def load_ppo_ckpt(env, ckpt_path):
 
     obs_w, obs_f = env.get_observation_space()
     act_w, act_f = env.get_action_space()
-    worker_model = MaskedSharedActorCriticModel.build(obs_w, act_w, hidden_size=hidden_size, use_rnn=use_rnn)
-    firm_model   = MaskedSharedActorCriticModel.build(obs_f, act_f, hidden_size=hidden_size, use_rnn=use_rnn)
+    worker_model = PerCandidateActorCriticModel.build(obs_w, act_w, hidden_size=hidden_size, use_rnn=use_rnn)
+    firm_model   = PerCandidateActorCriticModel.build(obs_f, act_f, hidden_size=hidden_size, use_rnn=use_rnn)
 
     # Trainer hyperparameters don't affect inference; defaults are fine for deserialization.
     ppo_kwargs = dict(
@@ -162,7 +162,8 @@ def make_ppo_policy(env, ckpt_path):
 
 
 def build_rollout_fn(env, policy_step, init_agent_state, num_market_steps,
-                     compute_true_matched_welfare: bool = False):
+                     compute_true_matched_welfare: bool = False,
+                     slim_history: bool = False):
     """Build a pure ``rollout_fn(rng) -> history`` whose body is a
     ``lax.scan`` over ``num_market_steps`` market periods, each consisting of
     an inner ``lax.scan`` over ``STEPS_PER_PERIOD`` phase steps. The
@@ -227,16 +228,41 @@ def build_rollout_fn(env, policy_step, init_agent_state, num_market_steps,
             "social_welfare_da_ref": sm["social_welfare_da_ref"],
             "friction_loss":     sm["friction_loss"],
             "match_rate":        sm["match_rate"],
+            # Ground-truth-scale metrics from hirerl.metrics.ground_truth_metrics.
+            # compute_all_metrics reads them off ``state.matched``, so these are
+            # already committed-gauge and carry no ``_committed`` suffix -- the
+            # same convention the belief-scale regret_*_total follow here.
+            "regret_true_total":     sm["regret_true_total"],
+            "regret_true_pos_total": sm["regret_true_pos_total"],
+            "execution_loss":        sm["execution_loss"],
+            "social_welfare_true":   sm["social_welfare_true"],
             "reward_w_per_agent":    rew_w_settled,
             "reward_f_per_agent":    rew_f_settled,
             "regret_w_per_agent":    per["per_worker_regret"],
             "regret_f_per_agent":    per["per_firm_regret"],
             "info_loss_w_per_agent": per["per_worker_information_loss"],
             "info_loss_f_per_agent": per["per_firm_information_loss"],
-            "matched_matrix":        env_state.matched,
-            "interviewed_matrix":    env_state.interviewed,
-            "cumulative_tenure":     env_state.cumulative_tenure,
         }
+        if not slim_history:
+            # Three (Nw, Nf) matrices per period, which the scan stacks to
+            # (N, T, Nw, Nf). They feed only gantt_seed0 and the coverage /
+            # tenure heatmaps, and at a long horizon they are what kills the
+            # run: at 32 seeds x 20,000 periods x 100x100 that is 6.4 GB for
+            # matched, 6.4 GB for interviewed and 25.6 GB for the int32
+            # cumulative_tenure, so XLA gives up on the first transpose it
+            # meets -- "Autotuning failed for HLO ... pred[32,20000,100,100]
+            # ... No valid config found!" on a 24 GB card.
+            #
+            # Dropping them is not a smaller experiment. The scan carry is
+            # untouched, so every retained metric is bit-identical. Lowering
+            # --num_seeds would NOT be equivalent, because
+            # split(key, 8) != split(key, 32)[:8] -- it draws different
+            # markets and breaks pairing with the baselines.
+            record.update({
+                "matched_matrix":     env_state.matched,
+                "interviewed_matrix": env_state.interviewed,
+                "cumulative_tenure":  env_state.cumulative_tenure,
+            })
         if compute_true_matched_welfare:
             U_true = jnp.einsum("id,jd->ij", env_state.x, env_state.y)
             record["true_matched_welfare"] = 2.0 * jnp.sum(
@@ -311,6 +337,14 @@ def build_stateful_rollout_fn(env, ppo_agent_w, ppo_agent_f, num_market_steps,
             "social_welfare_da_ref": sm["social_welfare_da_ref"],
             "friction_loss":     sm["friction_loss"],
             "match_rate":        sm["match_rate"],
+            # Ground-truth-scale metrics from hirerl.metrics.ground_truth_metrics.
+            # compute_all_metrics reads them off ``state.matched``, so these are
+            # already committed-gauge and carry no ``_committed`` suffix -- the
+            # same convention the belief-scale regret_*_total follow here.
+            "regret_true_total":     sm["regret_true_total"],
+            "regret_true_pos_total": sm["regret_true_pos_total"],
+            "execution_loss":        sm["execution_loss"],
+            "social_welfare_true":   sm["social_welfare_true"],
         }
         if compute_true_matched_welfare:
             U_true = jnp.einsum("id,jd->ij", env_state.x, env_state.y)
@@ -347,6 +381,13 @@ def main():
     parser.add_argument("--sigma_match", type=float, default=0.1)
     parser.add_argument("--lambda_reveal", type=float, default=1.0)
     parser.add_argument(
+        "--revelation_model", choices=["scaled_noisy", "shrinking_noise", "carryover"],
+        default="scaled_noisy",
+        help="How the post-retention belief depends on tenure. Forwarded "
+             "to the trainer and the eval; see train_hirerl_ippo.py --help.",
+    )
+    parser.add_argument("--sigma_reveal", type=float, default=3.0)
+    parser.add_argument(
         "--outside_option", type=float, default=0.0,
         help="Reservation utility threshold; should match the value used at "
              "training time. Pass -1e9 to effectively disable (matches "
@@ -356,6 +397,14 @@ def main():
         "--non_negative_features", action="store_true",
         help="Sample x, y as half-normal so x.y >= 0 always. Should match the "
              "value used at training time.",
+    )
+    parser.add_argument(
+        "--interview_mode", type=str, default="exclusive_role",
+        choices=["exclusive_role", "capacity_limited"],
+        help="Interview matching protocol. Must match the value used at "
+             "training time -- a mismatched protocol changes the action "
+             "masks and interview dynamics, so the policy is evaluated "
+             "out-of-distribution.",
     )
     parser.add_argument(
         "--hat_init_value", type=float, default=0.0,
@@ -397,8 +446,8 @@ def main():
                         help="Base seed; per-seed rollouts use seed + i for i in 0..num_seeds-1.")
     parser.add_argument("--num_seeds", type=int, default=32,
                         help="Number of independent eval rollouts to run sequentially. "
-                             "Aggregates (mean / 95% CI) are reported across these seeds.")
-    parser.add_argument("--wandb_entity", default="haijingzong-university-of-washington")
+                             "Aggregates (mean / 95%% CI) are reported across these seeds.")
+    parser.add_argument("--wandb_entity", default=None)
     parser.add_argument("--wandb_project", default="hireRL")
     parser.add_argument("--run_name", default=None)
     parser.add_argument("--no_wandb", action="store_true",
@@ -406,6 +455,18 @@ def main():
     parser.add_argument("--out_dir", type=str, default=None,
                         help="Output directory for PNGs / CSVs. Defaults to a "
                              "timestamped subdir under examples/eval_outputs/.")
+    parser.add_argument(
+        "--slim_history", action="store_true",
+        help="Do not record the per-period (Nw, Nf) matrices "
+             "(matched_matrix, interviewed_matrix, cumulative_tenure). Drops "
+             "gantt_seed0 and the coverage / tenure heatmaps; every CSV and "
+             "every other figure is unchanged and bit-identical. Required at "
+             "a long horizon: those three cost 38 GB at 32 seeds x 20,000 "
+             "periods x 100x100 and XLA fails to transpose them on a 24 GB "
+             "card. The dropped figures are unreadable at that horizon "
+             "anyway -- the Gantt's width scales with T (240,000 px at "
+             "T=20,000).",
+    )
     parser.add_argument(
         "--plot_true_matched_welfare", action="store_true",
         help="Also compute and plot true_matched_welfare = 2*sum(matched * <x, y>) "
@@ -430,6 +491,9 @@ def main():
         noisy_hat_init=args.noisy_hat_init,
         sigma_init=args.sigma_init,
         public_retention_signal=args.public_retention_signal,
+        revelation_model=args.revelation_model,
+        sigma_reveal=args.sigma_reveal,
+        interview_mode=args.interview_mode,
     )
     env = HireRLEnv(config)
 
@@ -464,6 +528,7 @@ def main():
     rollout_fn = build_rollout_fn(
         env, policy_step, init_agent_state, args.num_periods,
         compute_true_matched_welfare=args.plot_true_matched_welfare,
+        slim_history=args.slim_history,
     )
     rollout_batched = jax.jit(jax.vmap(rollout_fn))
 
@@ -557,6 +622,17 @@ def main():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fig.savefig(path, dpi=120, bbox_inches="tight")
         print(f"  saved {path}")
+        # Paper-styled figures (keys ending in "_paper") additionally get a
+        # vector PDF for direct \includegraphics use, and go to W&B both as a
+        # logged image (browsable) and as the PDF file (downloadable from the
+        # run's Files tab).
+        if name.endswith("_paper"):
+            pdf_path = os.path.join(out_dir, f"{name}.pdf")
+            fig.savefig(pdf_path, format="pdf", bbox_inches="tight")
+            print(f"  saved {pdf_path}")
+            if use_wandb:
+                wandb.log({f"plot/{name}": wandb.Image(fig)})
+                wandb.save(pdf_path, base_path=out_dir, policy="now")
         if use_wandb and name in WANDB_FIG_KEYS:
             wandb.log({f"plot/{name}": wandb.Image(fig)})
         plt.close(fig)

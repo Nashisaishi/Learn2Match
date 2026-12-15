@@ -1,7 +1,6 @@
 """Shared plotting utilities for HireRL settled-state rollouts.
 
-Single-seed consumers (``examples/eval_and_plot.py`` for RL policy rollouts,
-``ca-etc-hirerl/plot_ca_etc_baseline.py`` for the CA-ETC baseline) and
+Single-seed consumers (``examples/eval_and_plot.py`` for RL policy rollouts) and
 batched (multi-seed) consumers (``ca-etc-hirerl/plot_batched_ca_etc_baseline.py``
 and ``examples/eval_and_plot.py`` when ``--num_seeds > 1``) share this
 module, so all per-period metrics use the same gauge:
@@ -116,7 +115,7 @@ def make_figures(history: Dict[str, np.ndarray], env_config) -> Dict[str, plt.Fi
     if "social_welfare_da_ref" in history:
         ref_const = float(np.max(history["social_welfare_da_ref"]))
         axes[0].axhline(ref_const, ls="--", color="k",
-                        label="worker-proposing DA (true)")
+                        label="Worker-Optimal Stable Matching")
         axes[0].legend(fontsize=8, loc="best")
     axes[1].plot(t, history["friction_loss"]);  axes[1].set_title("Friction loss (DA gap)")
     axes[2].plot(t, history["match_rate"]);     axes[2].set_title("Match rate")
@@ -243,7 +242,7 @@ def save_batched_cumulative_csvs(history: Dict[str, np.ndarray], out_dir) -> Dic
     ]
     # CA-ETC additionally reports committed-gauge regret (state.matched only,
     # matching PPO's gauge). Appended as extra columns when present so
-    # compare_ppo_vs_caetc.py can pick gauge at plot time. PPO doesn't write
+    # a comparison script can pick the gauge at plot time. PPO doesn't write
     # these because its single ``regret_*_total`` is already committed-gauge.
     if "regret_w_total_committed" in history:
         cum_reg_w_committed = np.cumsum(
@@ -255,6 +254,24 @@ def save_batched_cumulative_csvs(history: Dict[str, np.ndarray], out_dir) -> Dic
             np.asarray(history["regret_f_total_committed"]), axis=1
         )
         series.append(("cum_regret_f_committed", _stats(cum_reg_f_committed)))
+    # Ground-truth-scale metrics (hirerl.metrics.ground_truth_metrics), appended
+    # on the same terms as the committed columns above: each baseline emits what
+    # it has, and --no_friction drops execution_loss along with friction_loss.
+    # Within one gauge, cum_regret_true = cum_friction_loss + cum_execution_loss.
+    for key, column in (
+        ("regret_true_total",                "cum_regret_true"),
+        ("regret_true_total_committed",      "cum_regret_true_committed"),
+        ("regret_true_pos_total",            "cum_regret_true_pos"),
+        ("regret_true_pos_total_committed",  "cum_regret_true_pos_committed"),
+        ("execution_loss",                   "cum_execution_loss"),
+        ("execution_loss_committed",         "cum_execution_loss_committed"),
+        ("social_welfare_true",              "cum_social_welfare_true"),
+        ("social_welfare_true_committed",    "cum_social_welfare_true_committed"),
+    ):
+        if key in history:
+            series.append(
+                (column, _stats(np.cumsum(np.asarray(history[key]), axis=1)))
+            )
     header = ["t"] + [
         f"{name}_{stat}" for name, _ in series for stat in ("mean", "median", "ci_lo", "ci_hi")
     ]
@@ -303,13 +320,13 @@ def save_batched_cumulative_csvs(history: Dict[str, np.ndarray], out_dir) -> Dic
     paths["friction_per_period"] = pp_fric_path
 
     # Per-period social welfare with optional DA-ref / planner upper bounds.
-    # Used by learn2match/examples/compare_ppo_vs_caetc.py for the 4-line overlay.
+    # Used for the comparison overlays.
     sw = np.asarray(history["social_welfare"])                 # (N, T)
     sw_path = out_dir / "social_welfare.csv"
     sw_series: list = [("actual", _stats(sw))]
     # CA-ETC writes a second SW gauge ("matched-only", i.e. post-RETENTION
     # state.matched -- the same gauge PPO eval uses). Stored as ``committed_*``
-    # columns so compare_ppo_vs_caetc.py can pick it via --sw_gauge committed
+    # columns so a comparison script can pick the committed gauge
     # for an apples-to-apples overlay against PPO. PPO eval doesn't write this
     # column because its single ``social_welfare`` value already IS the
     # committed gauge.
@@ -350,10 +367,12 @@ def save_batched_cumulative_csvs(history: Dict[str, np.ndarray], out_dir) -> Dic
     # reflects the actual cross-seed variability of the cumulative series.
     cum_sw_path = out_dir / "cumulative_social_welfare.csv"
     cum_series: list = [("cum_actual", _stats(np.cumsum(sw, axis=1)))]
+    cum_committed = None
     if "social_welfare_committed" in history:
         committed = np.asarray(history["social_welfare_committed"])
         if committed.shape == sw.shape:
-            cum_series.append(("cum_committed", _stats(np.cumsum(committed, axis=1))))
+            cum_committed = np.cumsum(committed, axis=1)
+            cum_series.append(("cum_committed", _stats(cum_committed)))
     if {"regret_w_total", "regret_f_total"}.issubset(history):
         rw = np.asarray(history["regret_w_total"])
         rf = np.asarray(history["regret_f_total"])
@@ -377,6 +396,29 @@ def save_batched_cumulative_csvs(history: Dict[str, np.ndarray], out_dir) -> Dic
                 row.extend([s["mean"][i], s["median"][i], s["ci_lo"][i], s["ci_hi"][i]])
             w.writerow(row)
     paths["cumulative_social_welfare"] = cum_sw_path
+
+    # Per-market finals: one row per evaluation market, holding the
+    # whole-episode cumulative value of each metric. Everything above
+    # aggregates over the market axis, which discards the pairing between
+    # methods -- but all methods are evaluated on the SAME markets (shared
+    # --eval_seed, --unified_seeds), so keeping the unaggregated finals lets a
+    # downstream analysis run a paired test across markets. Cheap: N rows.
+    pm_path = out_dir / "per_market_final.csv"
+    pm_series = [("cum_regret_w", cum_reg_w), ("cum_regret_f", cum_reg_f),
+                 ("cum_social_welfare", cum_welfare),
+                 ("cum_friction_loss", cum_friction)]
+    if "regret_w_total_committed" in history:
+        pm_series.append(("cum_regret_w_committed", cum_reg_w_committed))
+    if "regret_f_total_committed" in history:
+        pm_series.append(("cum_regret_f_committed", cum_reg_f_committed))
+    if cum_committed is not None:
+        pm_series.append(("cum_social_welfare_committed", cum_committed))
+    with pm_path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["market"] + [name for name, _ in pm_series])
+        for m in range(cum_reg_w.shape[0]):
+            w.writerow([m] + [float(arr[m, -1]) for _, arr in pm_series])
+    paths["per_market_final"] = pm_path
 
     return paths
 
@@ -432,10 +474,10 @@ def make_batched_figures(history: Dict[str, np.ndarray], env_config) -> Dict[str
     figs["aggregate"] = fig
 
     # 2) Aux: one figure per metric (social welfare, friction loss, match rate).
-    # The social-welfare figure additionally overlays the worker-proposing DA
-    # reference (green dashed) and the first-best planner welfare (red solid)
-    # so the gap between the policy and these two upper-bound references is
-    # directly visible. Slash-keyed so the saving loop nests them under
+    # The social-welfare figure additionally overlays the worker-optimal
+    # stable matching's welfare (green dashed), so the gap to it is directly
+    # visible. The planner's first best is kept in the CSVs but not drawn.
+    # Slash-keyed so the saving loop nests them under
     # ``aux/`` locally and ``plot/aux/...`` in W&B.
     aux_specs = [
         ("aux/social_welfare", "social_welfare", "Social welfare"),
@@ -454,11 +496,7 @@ def make_batched_figures(history: Dict[str, np.ndarray], env_config) -> Dict[str
             if "social_welfare_da_ref" in history:
                 per_seed_const = np.max(history["social_welfare_da_ref"], axis=1)
                 ax.axhline(float(np.mean(per_seed_const)), ls="--", color="g",
-                           label="DA ref mean")
-            if "social_welfare_planner" in history:
-                ax.axhline(float(np.mean(history["social_welfare_planner"])),
-                           ls="-", color="r",
-                           label="planner mean")
+                           label="Worker-Optimal Stable Matching")
         ax.set_title(title)
         ax.set_xlabel("market period")
         ax.grid(alpha=0.3)
@@ -572,35 +610,38 @@ def make_batched_figures(history: Dict[str, np.ndarray], env_config) -> Dict[str
     figs["final_distribution"] = fig
 
     # 6) Worker-side match Gantt for seed 0 only -- per-seed alias differences
-    # make any cross-seed aggregation meaningless.
-    matched_s0 = history["matched_matrix"][0]                          # (T, Nw, Nf)
-    T = matched_s0.shape[0]
-    partner = np.full((T, Nw), -1, dtype=np.int32)
-    for ti in range(T):
-        row_any = matched_s0[ti].any(axis=1)
-        row_idx = matched_s0[ti].argmax(axis=1)
-        partner[ti] = np.where(row_any, row_idx, -1)
-    base_cmap = plt.get_cmap("tab20", max(Nf, 20))
-    colors = np.zeros((Nf + 1, 4))
-    colors[0] = (0.92, 0.92, 0.92, 1.0)
-    for j in range(Nf):
-        colors[j + 1] = base_cmap(j % base_cmap.N)
-    cmap = plt.matplotlib.colors.ListedColormap(colors)
-    img = (partner + 1).T
-    fig, ax = plt.subplots(figsize=(max(8, T * 0.10), max(3, Nw * 0.35)))
-    ax.imshow(img, aspect="auto", cmap=cmap, vmin=0, vmax=Nf, interpolation="nearest",
-              extent=[t[0] - 0.5, t[-1] + 0.5, Nw - 0.5, -0.5])
-    ax.set_xlabel("market period")
-    ax.set_ylabel("worker id")
-    ax.set_title("Seed-0 worker-side match timeline")
-    ax.set_yticks(range(Nw))
-    if Nf <= 20:
-        handles = [plt.Rectangle((0, 0), 1, 1, color=colors[0], label="unmatched")]
-        handles += [plt.Rectangle((0, 0), 1, 1, color=colors[j + 1], label=f"firm {j}") for j in range(Nf)]
-        ax.legend(handles=handles, loc="upper right", bbox_to_anchor=(1.18, 1.0),
-                  fontsize=7, ncol=1, frameon=False)
-    fig.tight_layout()
-    figs["gantt_seed0"] = fig
+    # make any cross-seed aggregation meaningless. Optional, like the coverage
+    # panel below: a history recorded with --slim_history carries no
+    # matched_matrix, because at a long horizon that one array is 6.4 GB.
+    if "matched_matrix" in history:
+        matched_s0 = history["matched_matrix"][0]                          # (T, Nw, Nf)
+        T = matched_s0.shape[0]
+        partner = np.full((T, Nw), -1, dtype=np.int32)
+        for ti in range(T):
+            row_any = matched_s0[ti].any(axis=1)
+            row_idx = matched_s0[ti].argmax(axis=1)
+            partner[ti] = np.where(row_any, row_idx, -1)
+        base_cmap = plt.get_cmap("tab20", max(Nf, 20))
+        colors = np.zeros((Nf + 1, 4))
+        colors[0] = (0.92, 0.92, 0.92, 1.0)
+        for j in range(Nf):
+            colors[j + 1] = base_cmap(j % base_cmap.N)
+        cmap = plt.matplotlib.colors.ListedColormap(colors)
+        img = (partner + 1).T
+        fig, ax = plt.subplots(figsize=(max(8, T * 0.10), max(3, Nw * 0.35)))
+        ax.imshow(img, aspect="auto", cmap=cmap, vmin=0, vmax=Nf, interpolation="nearest",
+                  extent=[t[0] - 0.5, t[-1] + 0.5, Nw - 0.5, -0.5])
+        ax.set_xlabel("market period")
+        ax.set_ylabel("worker id")
+        ax.set_title("Seed-0 worker-side match timeline")
+        ax.set_yticks(range(Nw))
+        if Nf <= 20:
+            handles = [plt.Rectangle((0, 0), 1, 1, color=colors[0], label="unmatched")]
+            handles += [plt.Rectangle((0, 0), 1, 1, color=colors[j + 1], label=f"firm {j}") for j in range(Nf)]
+            ax.legend(handles=handles, loc="upper right", bbox_to_anchor=(1.18, 1.0),
+                      fontsize=7, ncol=1, frameon=False)
+        fig.tight_layout()
+        figs["gantt_seed0"] = fig
 
     # 7) Interview coverage + cumulative tenure heatmaps (final period, seed-mean).
     # Coverage panel: fraction of seeds where (i, j) was ever interviewed by the
@@ -643,6 +684,54 @@ def make_batched_figures(history: Dict[str, np.ndarray], env_config) -> Dict[str
                                  color="white" if tnorm < 0.5 else "black", fontsize=8)
         fig.tight_layout()
         figs["coverage_heatmap"] = fig
+
+        # Paper-styled twin of the same two panels: Times serif, everything at
+        # fontsize 25 (ticks, axis labels, colorbar, in-cell numbers), sized so
+        # the annotations stay legible. Saved as PDF by eval_and_plot's figure
+        # loop (keys ending in "_paper" get a .pdf next to the .png). The
+        # diagnostic version above keeps its compact style for W&B.
+        paper_rc = {
+            "font.family": "serif",
+            "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+            "mathtext.fontset": "stix",
+        }
+        with plt.rc_context(paper_rc):
+            fig, axes = plt.subplots(
+                1, 2, figsize=(18, max(7.0, 0.8 * Nw + 3.0)))
+
+            panels = [
+                (coverage_mean, "viridis", dict(vmin=0.0, vmax=1.0),
+                 "Interview Coverage", "fraction of episodes interviewed",
+                 "{:.2f}"),
+                (tenure_mean, "magma", {},
+                 "Cumulative Tenure", "mean periods (i,j) was matched",
+                 "{:.1f}"),
+            ]
+            for ax, (mat, cmap, lims, title, cbar_label, fmt) in zip(axes, panels):
+                im = ax.imshow(mat, cmap=cmap, aspect="auto",
+                               interpolation="nearest", **lims)
+                ax.set_title(title, fontsize=25)
+                ax.set_xlabel("firm id", fontsize=20)
+                ax.set_ylabel("worker id", fontsize=25)
+                ax.set_xticks(range(Nf))
+                ax.set_yticks(range(Nw))
+                ax.tick_params(axis="x", labelsize=20)
+                ax.tick_params(axis="y", labelsize=25)
+                cbar = fig.colorbar(im, ax=ax)
+                cbar.set_label(cbar_label, fontsize=25)
+                cbar.ax.tick_params(labelsize=25)
+                if max(Nw, Nf) <= 12:
+                    vmax = lims.get("vmax", max(float(mat.max()), 1e-9))
+                    vmin = lims.get("vmin", float(mat.min()))
+                    for i in range(Nw):
+                        for j in range(Nf):
+                            v = mat[i, j]
+                            vnorm = (v - vmin) / max(vmax - vmin, 1e-9)
+                            ax.text(j, i, fmt.format(v), ha="center",
+                                    va="center", fontsize=25,
+                                    color="white" if vnorm < 0.5 else "black")
+            fig.tight_layout()
+            figs["coverage_heatmap_paper"] = fig
 
     return figs
 

@@ -1,21 +1,20 @@
 """Social welfare figures for the batched CA-ETC baseline.
 
-Two figures, three time-varying curves each (mean +/- 95% CI bands across
+Two figures, two time-varying curves each (mean +/- 95% CI bands across
 seeds):
 
 * ``actual``  -- per-period ``history["social_welfare"]`` (already computed
   in the baseline under the ``effective = matched | tentative_matched`` gauge).
-* ``DA ref``  -- worker-proposing DA welfare on the TRUE U. Derived from
-  existing history fields via the identity
+* ``da_ref``  -- the worker-optimal stable matching's welfare on the TRUE U
+  (worker-proposing DA), labelled "Worker-Optimal Stable Matching". Derived
+  from existing history fields via the identity
   ``SW_da_ref = social_welfare + regret_w_total + regret_f_total``
   (since regret_*_total is already measured against ``ref_f * U_true``).
-* ``planner`` -- first-best linear-assignment welfare on the true
-  U = x @ y.T. Computed host-side per (seed, period) via
-  ``scipy.optimize.linear_sum_assignment``. Requires ``x_snap`` and
-  ``y_snap`` in the history.
+  Optional, and silently skipped if those fields are missing -- the actual
+  SW curve always plots.
 
-Both ``DA ref`` and ``planner`` are optional and silently skipped if the
-required history fields are missing -- the actual SW curve always plots.
+The planner's first best is not drawn. ``_planner_per_period`` still
+computes it for the CSVs (plot_batched_ca_etc_baseline.py).
 
 Two public entry points:
 
@@ -73,12 +72,11 @@ def _planner_per_period(x_snap: np.ndarray, y_snap: np.ndarray) -> np.ndarray:
 def _compute_welfare_series(
     history: Dict[str, np.ndarray],
     with_da_ref: bool,
-    with_planner: bool,
 ) -> Dict[str, np.ndarray]:
     """Returns per-period welfare series. Each value is (N, T).
 
-    Always includes ``actual``; ``da_ref`` and ``planner`` only if their
-    inputs are present and the corresponding flag is True.
+    Always includes ``actual``; ``da_ref`` only if its inputs are present and
+    ``with_da_ref`` is True.
     """
     out: Dict[str, np.ndarray] = {}
     if "social_welfare" not in history:
@@ -91,25 +89,12 @@ def _compute_welfare_series(
         rw = np.asarray(history["regret_w_total"])
         rf = np.asarray(history["regret_f_total"])
         out["da_ref"] = sw + rw + rf
-    if with_planner:
-        if "social_welfare_planner" in history:
-            planner = np.asarray(history["social_welfare_planner"])
-            if planner.ndim == 1:  # (N,) -- broadcast to (N, T) for plotting
-                planner = np.broadcast_to(planner[:, None], sw.shape).copy()
-            if planner.shape == sw.shape:
-                out["planner"] = planner
-        elif {"x_snap", "y_snap"}.issubset(history):
-            out["planner"] = _planner_per_period(
-                np.asarray(history["x_snap"]),
-                np.asarray(history["y_snap"]),
-            )
     return out
 
 
 _STYLE = [
-    ("actual",  "actual (belief, effective)",            "C0", "-"),
-    ("da_ref",  "DA ref (true U, worker-proposing)",     "C2", "--"),
-    ("planner", "planner (first-best, linear assignment)", "C3", "-"),
+    ("actual",  "actual (belief, effective)",     "C0", "-"),
+    ("da_ref",  "Worker-Optimal Stable Matching", "C2", "--"),
 ]
 
 
@@ -150,10 +135,9 @@ def make_cumulative_welfare_figure(
     history: Dict[str, np.ndarray],
     *,
     with_da_ref: bool = True,
-    with_planner: bool = True,
 ) -> Optional[plt.Figure]:
-    """Cumulative-over-time SW figure (3 lines, mean ± 95% CI)."""
-    series = _compute_welfare_series(history, with_da_ref, with_planner)
+    """Cumulative-over-time SW figure (2 lines, mean ± 95% CI)."""
+    series = _compute_welfare_series(history, with_da_ref)
     return _build_welfare_figure(series, np.asarray(history["t"]), cumulative=True)
 
 
@@ -161,10 +145,9 @@ def make_per_period_welfare_figure(
     history: Dict[str, np.ndarray],
     *,
     with_da_ref: bool = True,
-    with_planner: bool = True,
 ) -> Optional[plt.Figure]:
-    """Per-market-period SW figure (3 lines, mean ± 95% CI). No cumsum."""
-    series = _compute_welfare_series(history, with_da_ref, with_planner)
+    """Per-market-period SW figure (2 lines, mean ± 95% CI). No cumsum."""
+    series = _compute_welfare_series(history, with_da_ref)
     return _build_welfare_figure(series, np.asarray(history["t"]), cumulative=False)
 
 
@@ -172,7 +155,6 @@ def make_welfare_figures(
     history: Dict[str, np.ndarray],
     *,
     with_da_ref: bool = True,
-    with_planner: bool = True,
     include_per_period: bool = True,
     include_cumulative: bool = True,
 ) -> Dict[str, plt.Figure]:
@@ -186,7 +168,7 @@ def make_welfare_figures(
     Either entry is omitted if the corresponding ``include_*`` flag is False
     or the actual social_welfare trace is missing from history.
     """
-    series = _compute_welfare_series(history, with_da_ref, with_planner)
+    series = _compute_welfare_series(history, with_da_ref)
     if "actual" not in series:
         return {}
     t = np.asarray(history["t"])

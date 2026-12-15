@@ -12,6 +12,9 @@ from .constants import (
     RECEIVER_FIRM_FIRST,
     RECEIVER_WORKER_FIRST,
     RETENTION,
+    REVEAL_CARRYOVER,
+    REVEAL_SCALED_NOISY,
+    REVEAL_SHRINKING_NOISE,
 )
 from .state import HireRLConst, HireRLState
 
@@ -169,6 +172,8 @@ def phase_interview_propose(
     max_per_step: int,
     allow_on_the_job_search: bool = False,
     public_retention_signal: bool = False,  # accepted for dispatch symmetry; unused
+    revelation_model: str = REVEAL_SCALED_NOISY,  # accepted for dispatch symmetry; unused
+    sigma_reveal: float = 3.0,  # accepted for dispatch symmetry; unused
 ):
     arange_w = jnp.arange(Nw)
     arange_f = jnp.arange(Nf)
@@ -224,6 +229,8 @@ def phase_interview_respond(
     max_per_step: int,
     allow_on_the_job_search: bool = False,
     public_retention_signal: bool = False,
+    revelation_model: str = REVEAL_SCALED_NOISY,
+    sigma_reveal: float = 3.0,
 ):
     arange_w = jnp.arange(Nw)
     arange_f = jnp.arange(Nf)
@@ -313,6 +320,18 @@ def phase_interview_respond(
         new_hat_x = jnp.where(update_mask, new_hat_x_pair, state.hat_x)
         new_hat_y = jnp.where(update_mask, new_hat_y_pair, state.hat_y)
 
+    if revelation_model == REVEAL_CARRYOVER:
+        # Remember the interview observation the belief just took, so that
+        # retention can carry its error into the on-the-job observations.
+        # Same mask as the belief update: once the pair has been matched,
+        # neither changes. (public_retention_signal is refused for carryover
+        # in HireRLConfig, so update_mask is always defined here.)
+        new_hat_x_interview = jnp.where(update_mask, new_hat_x_pair, state.hat_x_interview)
+        new_hat_y_interview = jnp.where(update_mask, new_hat_y_pair, state.hat_y_interview)
+    else:
+        new_hat_x_interview = state.hat_x_interview
+        new_hat_y_interview = state.hat_y_interview
+
     new_interviewed = state.interviewed | final_edges
     interviews_this = jnp.sum(final_edges).astype(jnp.int32)
 
@@ -321,6 +340,8 @@ def phase_interview_respond(
         interview_accept_f=new_accept_f,
         hat_x=new_hat_x,
         hat_y=new_hat_y,
+        hat_x_interview=new_hat_x_interview,
+        hat_y_interview=new_hat_y_interview,
         interviewed=new_interviewed,
         interviews_this_period=interviews_this,
         total_interviews=state.total_interviews + interviews_this,
@@ -345,6 +366,8 @@ def phase_match_propose(
     max_per_step: int,
     allow_on_the_job_search: bool = False,  # accepted for dispatch symmetry; unused
     public_retention_signal: bool = False,  # accepted for dispatch symmetry; unused
+    revelation_model: str = REVEAL_SCALED_NOISY,  # accepted for dispatch symmetry; unused
+    sigma_reveal: float = 3.0,  # accepted for dispatch symmetry; unused
 ):
     arange_w = jnp.arange(Nw)
     worker_unmatched = _row_unmatched(state.matched)
@@ -379,6 +402,8 @@ def phase_match_respond(
     max_per_step: int,
     allow_on_the_job_search: bool = False,  # accepted for dispatch symmetry; unused
     public_retention_signal: bool = False,  # accepted for dispatch symmetry; unused
+    revelation_model: str = REVEAL_SCALED_NOISY,  # accepted for dispatch symmetry; unused
+    sigma_reveal: float = 3.0,  # accepted for dispatch symmetry; unused
 ):
     arange_w = jnp.arange(Nw)
     arange_f = jnp.arange(Nf)
@@ -421,6 +446,8 @@ def phase_retention(
     max_per_step: int,
     allow_on_the_job_search: bool = False,  # accepted for dispatch symmetry; unused
     public_retention_signal: bool = False,
+    revelation_model: str = REVEAL_SCALED_NOISY,
+    sigma_reveal: float = 3.0,
 ):
     d = state.x.shape[1]
     candidate = state.matched | state.tentative_matched
@@ -438,14 +465,48 @@ def phase_retention(
     )
 
     rng_w, rng_f = jax.random.split(rng)
-    eps_w = jax.random.normal(rng_w, (Nw, Nf, d)) * const.sigma_match
-    eps_f = jax.random.normal(rng_f, (Nw, Nf, d)) * const.sigma_match
+    tenure_f = cumulative_tenure_new.astype(jnp.float32)              # (Nw, Nf)
 
-    reveal_factor = jax.nn.sigmoid(
-        const.lambda_reveal * cumulative_tenure_new.astype(jnp.float32)
-    )                                                        # (Nw, Nf)
-    new_hat_x_pair = reveal_factor[:, :, None] * state.x[:, None, :] + eps_w
-    new_hat_y_pair = reveal_factor[:, :, None] * state.y[None, :, :] + eps_f
+    if revelation_model == REVEAL_SHRINKING_NOISE:
+        # Unbiased signal whose noise shrinks with tenure:
+        #   hat_x(tau) = x + exp(-lambda_reveal * tau) * N(0, sigma_reveal)
+        # E[hat_x(tau)] = x at every tenure, and the variances are summable, so
+        # hat_x -> x almost surely -- the asymptotic revelation property holds
+        # as stated, with no separate averaging estimator. Holding a match buys
+        # precision, not a larger mean, so expected reward no longer grows with
+        # tenure on its own. sigma_match is unused on this path.
+        shrink = jnp.exp(-const.lambda_reveal * tenure_f)              # (Nw, Nf)
+        eps_w = jax.random.normal(rng_w, (Nw, Nf, d)) * sigma_reveal
+        eps_f = jax.random.normal(rng_f, (Nw, Nf, d)) * sigma_reveal
+        new_hat_x_pair = state.x[:, None, :] + shrink[:, :, None] * eps_w
+        new_hat_y_pair = state.y[None, :, :] + shrink[:, :, None] * eps_f
+    elif revelation_model == REVEAL_CARRYOVER:
+        # The interview error is carried into the on-the-job observation and
+        # decays geometrically with tenure; fresh on-the-job noise is added
+        # every period and does not shrink:
+        #   hat_x(n) = x + exp(-lambda_reveal * n) * (hat_x_interview - x)
+        #                + N(0, sigma_match)
+        # n = cumulative_tenure_new counts the current period, so the first
+        # on-the-job observation (n = 1) keeps exp(-lambda) of the interview
+        # error. E[hat_x(n)] = x for a fixed pair and tenure; see
+        # HireRLConfig.revelation_model for the bias bound and convergence.
+        keep = jnp.exp(-const.lambda_reveal * tenure_f)[:, :, None]   # (Nw, Nf, 1)
+        eps_w = jax.random.normal(rng_w, (Nw, Nf, d)) * const.sigma_match
+        eps_f = jax.random.normal(rng_f, (Nw, Nf, d)) * const.sigma_match
+        x_b = state.x[:, None, :]
+        y_b = state.y[None, :, :]
+        new_hat_x_pair = x_b + keep * (state.hat_x_interview - x_b) + eps_w
+        new_hat_y_pair = y_b + keep * (state.hat_y_interview - y_b) + eps_f
+    else:
+        # Historical model: the latent is scaled towards zero at low tenure and
+        # the additive noise never shrinks, so the belief does not converge.
+        # Kept bit-exact, RNG consumption included.
+        eps_w = jax.random.normal(rng_w, (Nw, Nf, d)) * const.sigma_match
+        eps_f = jax.random.normal(rng_f, (Nw, Nf, d)) * const.sigma_match
+
+        reveal_factor = jax.nn.sigmoid(const.lambda_reveal * tenure_f)
+        new_hat_x_pair = reveal_factor[:, :, None] * state.x[:, None, :] + eps_w
+        new_hat_y_pair = reveal_factor[:, :, None] * state.y[None, :, :] + eps_f
 
     if public_retention_signal:
         # Each worker / firm has at most one True in their row / column under

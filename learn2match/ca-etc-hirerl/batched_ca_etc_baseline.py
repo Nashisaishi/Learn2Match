@@ -60,6 +60,7 @@ import numpy as np
 from jax_pbt.env.batched_env import BatchedEnv
 from hirerl.metrics import (
     belief_induced_match,
+    ground_truth_metrics,
     reference_match,
     worker_proposing_da,
 )
@@ -100,8 +101,12 @@ def _effective_metrics_single(state, outside: float) -> Dict[str, jax.Array]:
     info_loss_f_per = jnp.sum(eff_f * diff_x_sq, axis=0)
 
     bi_matched = belief_induced_match(state, outside)
-    bi_f = bi_matched.astype(jnp.float32)
-    friction = jnp.sum(ref_f * U_true) - jnp.sum(bi_f * U_true)
+    # Ground-truth-scale metrics, in both gauges. Everything here is valued at
+    # U_true and only the matching varies, so regret_true = friction + execution
+    # holds within each gauge. Supplies friction_loss, so it is not computed
+    # separately above.
+    gt = ground_truth_metrics(U_true, ref_matched, bi_matched, effective)
+    gt_committed = ground_truth_metrics(U_true, ref_matched, bi_matched, state.matched)
 
     social_welfare = jnp.sum(eff_f * (U_w_belief + U_f_belief))
     # Apples-to-apples gauge for compare-with-PPO: same formulas as above but
@@ -145,8 +150,15 @@ def _effective_metrics_single(state, outside: float) -> Dict[str, jax.Array]:
         "social_welfare_committed": social_welfare_committed,
         "regret_w_total_committed": regret_w_total_committed,
         "regret_f_total_committed": regret_f_total_committed,
-        "friction_loss": friction,
         "match_rate": match_rate,
+        # Effective-gauge ground-truth metrics (friction_loss among them).
+        **gt,
+        # Committed-gauge twins. friction_loss has none: it never touches the
+        # executed matching, so both gauges give the identical value.
+        "regret_true_total_committed": gt_committed["regret_true_total"],
+        "regret_true_pos_total_committed": gt_committed["regret_true_pos_total"],
+        "execution_loss_committed": gt_committed["execution_loss"],
+        "social_welfare_true_committed": gt_committed["social_welfare_true"],
         "x_snap": state.x,
         "y_snap": state.y,
     }
@@ -473,6 +485,142 @@ def _build_exploit_period(bench: BatchedEnv, const_batch, Nw: int, Nf: int, N: i
     return kernel
 
 
+def _build_gs_search_period(bench: BatchedEnv, const_batch, Nw: int, Nf: int, N: int, outside: float,
+                            hold_when_settled: bool = False, round_budget: Optional[int] = None):
+    """Returns a jit'd kernel for one exploitation period in which Gale-Shapley
+    is played out in the market, as in the commit loop of the original CA-ETC
+    (Pagare & Ghosh 2024, Algorithm 4 lines 12-16 and Algorithm 6 lines 11-13).
+
+    Each worker keeps a pointer into its estimated preference list. An
+    unmatched worker proposes to the firm at its pointer, a firm accepts the
+    proposer it ranks highest by its own estimates, and a worker that proposed
+    and was not accepted moves its pointer to the next firm. Nothing but the
+    two sides' own estimated lists and their own match status is used.
+
+    HireRL lets a worker propose only when both sides are unmatched, so a firm
+    can compare the worker it holds with new proposers only after that match
+    has been released. One Gale-Shapley round therefore takes two market
+    periods: an open period (proposals and acceptances, the accepted pairs are
+    retained and paid) and a release period (no proposals, every pair is
+    released). In the next open period every worker proposes again, a worker
+    that was accepted to the same firm.
+
+    Once an open period passes in which nobody is rejected, the matching of
+    that market is final (it is the Gale-Shapley matching of the estimated
+    lists). What happens next depends on ``hold_when_settled``:
+
+    False (default): no agent can observe that the whole market has stopped
+        rejecting, so the two-period rounds go on for the rest of the block
+        and the final matching is re-formed, and paid, every other period.
+        Only after ``round_budget`` rounds (K^2, the bound on Gale-Shapley
+        steps in the original analysis; longer than any exploitation block in
+        our settings) is the matching held in every period.
+    True: the matching is held in every later period of the block, with no
+        further release. This uses a market-wide signal, that no proposal was
+        rejected in the round, which a single agent does not observe. The
+        original algorithm needs no such signal because holding a match there
+        does not stop others from proposing; here the signal is given to
+        CA-ETC, in its favour.
+
+    Inputs:
+        rng, state
+        worker_prefs: (N, Nw, Nf) int32 -- each worker's list, best first.
+        firm_rank:    (N, Nf, Nw) int32 -- position of worker i in firm j's list.
+        ptr:          (N, Nw) int32     -- pointer into the worker's list.
+        partner:      (N, Nw) int32     -- firm held after the last open period, -1 if none.
+        last_reject:  (N,) int32        -- index (within the block) of the last period
+                                           in which some worker was rejected, -1 if none.
+        settled_at:   (N,) int32        -- index of the open period in which nobody was
+                                           rejected, -1 while the search is still going.
+        k:            () int32          -- index of this period within the block.
+        second:       () bool           -- True in the second period of a round.
+
+    Outputs:
+        (state, record, ptr, partner, last_reject, settled_at)
+    """
+    arange_f = jnp.arange(Nf, dtype=jnp.int32)
+    worst = jnp.int32(Nw + 1)
+    budget_periods = 2 * int(Nf * Nf if round_budget is None else round_budget)
+
+    @jax.jit
+    def kernel(rng, state, worker_prefs, firm_rank, ptr, partner, last_reject, settled_at, k, second):
+        if hold_when_settled:
+            # A market releases in the second period of a round until it has settled.
+            release = second & (settled_at < 0)                      # (N,) bool
+        else:
+            # Every market releases in the second period of every round.
+            release = jnp.broadcast_to(second & (k < budget_periods), (N,))
+        zeros_w = jnp.zeros((N, Nw), dtype=jnp.int32)
+        zeros_f = jnp.zeros((N, Nf), dtype=jnp.int32)
+        rng_p1, rng_p2, rng_p3, rng_p4, rng_p5 = jax.random.split(rng, 5)
+
+        # Phase 1, 2: NOOP (no new interviews in exploitation).
+        state, _, _, _, _ = bench.step(rng_p1, const_batch, state,
+                                       [{"choice": zeros_w}, {"choice": zeros_f}])
+        state, _, _, _, _ = bench.step(rng_p2, const_batch, state,
+                                       [{"choice": zeros_w}, {"choice": zeros_f}])
+
+        # ---- Phase 3: MATCH_PROPOSE -- unmatched workers propose to the firm
+        # at their pointer. Nobody proposes in a release period, and a worker
+        # whose match is being held is not unmatched, so it does not propose.
+        matched = state.matched                                      # (N, Nw, Nf)
+        worker_unmatched = ~jnp.any(matched, axis=-1)                # (N, Nw)
+        firm_unmatched = ~jnp.any(matched, axis=-2)                  # (N, Nf)
+        has_next = ptr < Nf                                          # list not exhausted
+        safe_ptr = jnp.minimum(ptr, Nf - 1)
+        target = jnp.take_along_axis(worker_prefs, safe_ptr[..., None], axis=-1).squeeze(-1)
+        target_free = jnp.take_along_axis(firm_unmatched, target, axis=-1)
+        propose = has_next & worker_unmatched & target_free & (~release)[:, None]   # (N, Nw)
+
+        worker_act_propose = jnp.where(propose, target + 1, 0).astype(jnp.int32)
+        state, _, _, _, _ = bench.step(rng_p3, const_batch, state,
+                                       [{"choice": worker_act_propose}, {"choice": zeros_f}])
+
+        # ---- Phase 4: MATCH_RESPOND -- each firm accepts the proposer it
+        # ranks highest by its own estimated list.
+        proposed_to = (target[..., None] == arange_f[None, None, :]) & propose[..., None]   # (N, Nw, Nf)
+        rank_wf = firm_rank.transpose(0, 2, 1)                       # (N, Nw, Nf)
+        score = jnp.where(proposed_to, rank_wf, worst)
+        best_i = jnp.argmin(score, axis=1).astype(jnp.int32)         # (N, Nf)
+        has_proposer = jnp.any(proposed_to, axis=1)                  # (N, Nf)
+        firm_act_accept = jnp.where(has_proposer, best_i + 1, 0).astype(jnp.int32)
+        state, _, _, _, _ = bench.step(rng_p4, const_batch, state,
+                                       [{"choice": zeros_w}, {"choice": firm_act_accept}])
+
+        # ---- Per-seed metric record (post-MATCH_RESPOND view). ----
+        record = _vmapped_metrics(state, outside)
+
+        # ---- Pointer update: a worker that proposed and was not accepted
+        # moves on to the next firm in its list.
+        held = state.matched | state.tentative_matched               # (N, Nw, Nf)
+        accepted = jnp.take_along_axis(held, target[..., None], axis=-1).squeeze(-1) & propose
+        rejected = propose & (~accepted)
+        new_ptr = ptr + rejected.astype(jnp.int32)
+        any_rejected = jnp.any(rejected, axis=-1)                    # (N,)
+        new_last_reject = jnp.where(any_rejected, k, last_reject)
+        # The market settles in the first open period without a rejection.
+        new_settled_at = jnp.where((settled_at < 0) & (~release) & (~any_rejected), k, settled_at)
+
+        worker_has = jnp.any(held, axis=-1)                          # (N, Nw)
+        firm_has = jnp.any(held, axis=-2)                            # (N, Nf)
+        cur_partner = jnp.where(
+            worker_has, jnp.argmax(held.astype(jnp.int32), axis=-1), -1
+        ).astype(jnp.int32)
+        new_partner = jnp.where(release[:, None], partner, cur_partner)
+
+        # ---- Phase 5: RETENTION -- keep every pair, except in a release
+        # period, in which every pair is released.
+        keep = (~release)[:, None]
+        worker_act_retain = (worker_has & keep).astype(jnp.int32)
+        firm_act_retain = (firm_has & keep).astype(jnp.int32)
+        state, _, _, _, _ = bench.step(rng_p5, const_batch, state,
+                                       [{"choice": worker_act_retain}, {"choice": firm_act_retain}])
+
+        return state, record, new_ptr, new_partner, new_last_reject, new_settled_at
+
+    return kernel
+
+
 # ---------------------------------------------------------------------------
 # BatchedCAETCBaseline
 # ---------------------------------------------------------------------------
@@ -505,6 +653,9 @@ class BatchedCAETCBaseline:
         use_confidence_check: bool = True,
         radius_scale: float = 0.5,
         unified_seeds: bool = False,
+        gs_search: bool = False,
+        gs_hold: bool = False,
+        gs_round_budget: Optional[int] = None,
     ) -> None:
         if num_seeds <= 0:
             raise ValueError(f"num_seeds must be positive, got {num_seeds}")
@@ -553,6 +704,19 @@ class BatchedCAETCBaseline:
         )
         self._exploit_period = _build_exploit_period(
             self.bench, self.const_batch, self.Nw, self.Nf, self.N, self.outside_option
+        )
+        # gs_search=False (default): Gale-Shapley is computed in one step from
+        # the estimated lists and the matching is re-formed every other period
+        # (the submission version). gs_search=True: Gale-Shapley is played out
+        # in the market in two-period rounds, see _build_gs_search_period.
+        # gs_hold=True (implies gs_search): the matching is also held in every
+        # period once a round has passed with no rejection.
+        self.gs_hold = bool(gs_hold)
+        self.gs_search = bool(gs_search) or self.gs_hold
+        self.gs_round_budget = gs_round_budget
+        self._gs_search_period = _build_gs_search_period(
+            self.bench, self.const_batch, self.Nw, self.Nf, self.N, self.outside_option,
+            hold_when_settled=self.gs_hold, round_budget=self.gs_round_budget,
         )
         # Jit'd auxiliary kernels.
         self._estimate_prefs_jit = jax.jit(
@@ -657,6 +821,87 @@ class BatchedCAETCBaseline:
             self._records.append(record)
             self._record_t.append(self.market_period)
 
+    def _exploitation_block_search(
+        self,
+        num_periods: int,
+        worker_prefs: jax.Array,
+        firm_prefs: jax.Array,
+        worker_to_firm: jax.Array,
+    ) -> Dict[str, Any]:
+        """Exploitation block with Gale-Shapley played out in the market.
+
+        Period k of the block is an open period when k is even and a release
+        period when k is odd, so one Gale-Shapley round takes two periods.
+        With ``gs_hold`` a market stops releasing after the first open period
+        in which nobody is rejected and holds that matching in every later
+        period of the block; without it the rounds go on for the whole block.
+        ``worker_to_firm`` (Gale-Shapley computed in one step from the same
+        lists) is used only to report how often the in-market search ends at
+        the same partner.
+        """
+        # firm_prefs[n, j, k] is the worker at position k; argsort inverts it.
+        firm_rank = jnp.argsort(firm_prefs, axis=-1).astype(jnp.int32)       # (N, Nf, Nw)
+        ptr = jnp.zeros((self.N, self.Nw), dtype=jnp.int32)
+        partner = jnp.full((self.N, self.Nw), -1, dtype=jnp.int32)
+        last_reject = jnp.full((self.N,), -1, dtype=jnp.int32)
+        settled_at = jnp.full((self.N,), -1, dtype=jnp.int32)
+        all_interviewed = bool(jnp.all(self.state.interviewed))
+
+        ran = 0
+        for k in range(num_periods):
+            if self._horizon_reached():
+                break
+            self.rng, sub = jax.random.split(self.rng)
+            self.state, record, ptr, partner, last_reject, settled_at = self._gs_search_period(
+                sub, self.state, worker_prefs, firm_rank, ptr, partner, last_reject, settled_at,
+                jnp.asarray(k, dtype=jnp.int32), jnp.asarray(k % 2 == 1),
+            )
+            self.market_period += 1
+            self._records.append(record)
+            self._record_t.append(self.market_period)
+            ran += 1
+
+        if ran == 0:
+            return {"periods": 0}
+        settled_np = np.asarray(settled_at)                                   # (N,)
+        last_reject_np = np.asarray(last_reject)                              # (N,)
+        partner_np = np.asarray(partner)                                      # (N, Nw)
+        ref_np = np.asarray(worker_to_firm)                                   # (N, Nw)
+        settled = settled_np >= 0
+        # Periods before the first open period with no rejection; the whole
+        # block for a market that never gets there. With gs_hold the matching
+        # is held in every period after that.
+        search_periods = np.where(settled, settled_np, ran)
+        held_periods = (ran - search_periods) if self.gs_hold else np.zeros_like(search_periods)
+        # A rejection after the settling period would mean the hold was wrong.
+        reject_after_settle = int(np.sum(settled & (last_reject_np > settled_np)))
+        summary = {
+            "periods": int(ran),
+            "hold_after_settling": bool(self.gs_hold),
+            "seeds_settled": int(settled.sum()),
+            "search_periods_median": float(np.median(search_periods)),
+            "search_periods_max": int(search_periods.max()),
+            "held_periods_mean": float(held_periods.mean()),
+            "reject_after_settle": reject_after_settle,
+            "pairs_matched_mean": float((partner_np >= 0).sum(axis=1).mean()),
+            "same_as_one_step_gs": float((partner_np == ref_np).mean()),
+            "seeds_identical_to_one_step_gs": int((partner_np == ref_np).all(axis=1).sum()),
+            "all_pairs_interviewed": all_interviewed,
+        }
+        print(
+            f"  [in-market GS] hold after settling={self.gs_hold}  periods={summary['periods']}  "
+            f"seeds settled={summary['seeds_settled']}/{self.N}  "
+            f"search periods: median={summary['search_periods_median']:.0f} "
+            f"max={summary['search_periods_max']}  "
+            f"held periods/seed={summary['held_periods_mean']:.1f}  "
+            f"rejections after settling={reject_after_settle}  "
+            f"pairs matched/seed={summary['pairs_matched_mean']:.2f}/{self.Nw}  "
+            f"same partner as one-step GS={100 * summary['same_as_one_step_gs']:.1f}% "
+            f"({summary['seeds_identical_to_one_step_gs']}/{self.N} seeds identical)  "
+            f"all pairs interviewed={all_interviewed}"
+        )
+        return summary
+
     # ---------------- main run ----------------
 
     def run(self) -> Dict[str, np.ndarray]:
@@ -707,9 +952,16 @@ class BatchedCAETCBaseline:
                 f"{n_all_f}/{self.N} seeds fully f-separated)"
             )
 
-            self._exploitation_block(exploit_periods, worker_to_firm)
+            gs_summary: Dict[str, Any] = {}
+            if self.gs_search:
+                gs_summary = self._exploitation_block_search(
+                    exploit_periods, worker_prefs, firm_prefs, worker_to_firm
+                )
+            else:
+                self._exploitation_block(exploit_periods, worker_to_firm)
 
             self._epoch_log.append({
+                **{f"gs_{key}": val for key, val in gs_summary.items()},
                 "epoch": int(epoch),
                 "market_period": int(self.market_period),
                 "exp_periods": int(exp_periods),
@@ -727,19 +979,66 @@ class BatchedCAETCBaseline:
         """Stack records to (N, T, ...) and pull to host once."""
         if not self._records:
             return {"t": np.zeros((0,), dtype=np.int32)}
-        # Stack along a new "time" axis (axis=1; axis=0 is already seed).
-        stacked = jax.tree_util.tree_map(
-            lambda *xs: jnp.stack(xs, axis=1), *self._records
-        )
-        history_np: Dict[str, np.ndarray] = {
-            k: np.asarray(v) for k, v in stacked.items()
-        }
+        keys = list(self._records[0].keys())
+        if os.environ.get("CAETC_RECORD_DIAG"):
+            self._print_record_diag(keys)
+        # Fill a preallocated host buffer per leaf, one record at a time.
+        #
+        # The obvious implementation -- one tree_map of jnp.stack over the
+        # whole record list -- fails two ways at a long horizon, and the
+        # T=20,000 100x100 run hit both. First, it builds a single XLA op
+        # whose operand count IS the horizon: batched_rr_etc.py notes this is
+        # "fine at 8k periods, pathological at 150k", and at 20k it cost a
+        # 9m36s compile of input_and_reduce_select_fusion. Second, it holds
+        # every record AND the whole stacked copy on device at once, ~2x the
+        # record buffer; matched_matrix alone is N*T*Nw*Nf bool = 6.4 GB at
+        # 32 seeds / 20,000 periods / 100x100, so the peak lands near 19 GB
+        # and a 24 GB card dies -- after the simulation has finished, losing
+        # the entire run.
+        #
+        # Going through the host avoids both: no XLA op is built at all, and
+        # device memory only ever holds the records that are left. This is
+        # what _LeanCAETC in compare_rr_vs_ca.py does for the two-method
+        # comparison, kept here so the full history gets it too. Records are
+        # popped as they are consumed so their device arrays are freed during
+        # the loop rather than at the end.
+        history_np: Dict[str, np.ndarray] = {}
+        n_rec = len(self._records)
+        for key in keys:
+            head = np.asarray(self._records[0][key])
+            buf = np.empty((head.shape[0], n_rec) + head.shape[1:],
+                           dtype=head.dtype)
+            for i, rec in enumerate(self._records):
+                buf[:, i, ...] = np.asarray(rec.pop(key))
+            history_np[key] = buf
+        self._records.clear()
         history_np["t"] = np.asarray(self._record_t, dtype=np.int32)
         history_np["epoch_log"] = self._epoch_log         # list of dicts
         history_np["num_seeds"] = self.N
         history_np["Nw"] = self.Nw
         history_np["Nf"] = self.Nf
         return history_np
+
+    def _print_record_diag(self, keys: List[str]) -> None:
+        """Report what the record buffer costs, and what it would cost at a
+        longer horizon. Set CAETC_RECORD_DIAG=1, and CAETC_RECORD_DIAG_T to
+        project a short run out to a horizon you are deciding whether to
+        attempt."""
+        T_proj = int(os.environ.get("CAETC_RECORD_DIAG_T", len(self._records)))
+        rows, total = [], 0
+        for key in keys:
+            a = self._records[0][key]
+            per = int(np.prod(a.shape)) * a.dtype.itemsize
+            rows.append((per * T_proj, key, tuple(a.shape), a.dtype.name, per))
+            total += per * T_proj
+        print(f"[record-diag] {len(self._records)} records held, "
+              f"projecting each to T={T_proj}")
+        for proj, key, shape, dt, per in sorted(rows, reverse=True)[:8]:
+            print(f"[record-diag]   {key:30s} {str(shape):16s} {dt:5s} "
+                  f"{per / 1e6:8.3f} MB/period -> {proj / 1e9:7.3f} GB")
+        print(f"[record-diag] records {total / 1e9:.3f} GB at T={T_proj}; "
+              f"one tree_map would peak at {2 * total / 1e9:.3f} GB across a "
+              f"{len(self._records)}-operand op")
 
 
 # ---------------------------------------------------------------------------

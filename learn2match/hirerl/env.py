@@ -66,6 +66,8 @@ class HireRLEnv(BaseEnv[HireRLConst, HireRLState]):
         self.max_interviews_per_step = int(config.max_interviews_per_agent_per_step)
         self.allow_on_the_job_search = bool(config.allow_on_the_job_search)
         self.public_retention_signal = bool(config.public_retention_signal)
+        self.revelation_model = str(config.revelation_model)
+        self._sigma_reveal = float(config.sigma_reveal)
         self._compute_settled_metrics = bool(config.compute_settled_metrics)
 
         self.num_worker_choices = max(self.Nf + 1, 2)
@@ -163,6 +165,8 @@ class HireRLEnv(BaseEnv[HireRLConst, HireRLState]):
             y=y.astype(jnp.float32),
             hat_x=hat_x_init.astype(jnp.float32),
             hat_y=hat_y_init.astype(jnp.float32),
+            hat_x_interview=hat_x_init.astype(jnp.float32),
+            hat_y_interview=hat_y_init.astype(jnp.float32),
             interviewed=jnp.zeros((Nw, Nf), dtype=jnp.bool_),
             matched=jnp.zeros((Nw, Nf), dtype=jnp.bool_),
             tentative_matched=jnp.zeros((Nw, Nf), dtype=jnp.bool_),
@@ -217,6 +221,8 @@ class HireRLEnv(BaseEnv[HireRLConst, HireRLState]):
             max_per_step=self.max_interviews_per_step,
             allow_on_the_job_search=self.allow_on_the_job_search,
             public_retention_signal=self.public_retention_signal,
+            revelation_model=self.revelation_model,
+            sigma_reveal=self._sigma_reveal,
         )
         # All five branches are computed; selection happens via a state pytree
         # select. This works under vmap (each env may be on a different phase).
@@ -294,7 +300,7 @@ class HireRLEnv(BaseEnv[HireRLConst, HireRLState]):
         #
         # When config.compute_settled_metrics=False (training envs), skip the
         # entire compute_all_metrics call -- training never reads info, and
-        # the 3 Nw*Nf-iter DA loops inside it dominate env-step cost at large
+        # the 2 Nw*Nf-iter DA loops inside it dominate env-step cost at large
         # N. When True (eval envs), still emit valid metrics: gate via
         # ``jnp.where`` -- under vmap ``lax.cond`` degrades to select anyway
         # (both branches computed), so ``where`` is no worse and simpler.
